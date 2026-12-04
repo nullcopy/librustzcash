@@ -8,7 +8,7 @@ and this library adheres to Rust's notion of
 ## [Unreleased]
 
 ### Changed
-- MSRV is now 1.89
+- MSRV is now 1.91.
 - Migrated to `zcash_primitives 0.31.0-pre.1`.
 
 ### Fixed

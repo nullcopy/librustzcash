@@ -11,7 +11,7 @@ and this library adheres to Rust's notion of
 - `zcash_encoding::ReverseHexError`
 
 ### Changed
-- MSRV is now 1.89
+- MSRV is now 1.91.
 - `zcash_encoding::ReverseHex::decode` now returns
   `Result<[u8; 32], ReverseHexError>` instead of `Option<[u8; 32]>`.
 

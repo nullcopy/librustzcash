@@ -11,6 +11,7 @@ workspace.
 ## [Unreleased]
 
 ### Changed
+- MSRV is now 1.91.
 - Removed dependency on `zcash_primitives` to reduce churn.
 
 ## [0.31.0-keystone.0] - 2026-11-10

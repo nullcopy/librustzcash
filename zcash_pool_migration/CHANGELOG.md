@@ -12,6 +12,7 @@ and this library adheres to Rust's notion of
 - `zcash_pool_migration::state::TransactionStatus::orchard_change`
 
 ### Changed
+- MSRV is now 1.91.
 - `zcash_pool_migration::engine::MigrationTransaction::from_parts` takes an additional
   `orchard_change: Option<Zatoshis>` last argument, the value the transaction returns to
   the Orchard pool as change (`None` for a transaction that produces none).

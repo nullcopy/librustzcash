@@ -20,7 +20,7 @@ workspace.
 - `testing::arb_u256` (behind the `test-dependencies` feature)
 
 ### Changed
-- MSRV is now 1.89
+- MSRV is now 1.91.
 
 ### Removed
 - `TransactionRequest::from_native_request_parts` and

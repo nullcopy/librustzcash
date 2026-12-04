@@ -21,6 +21,7 @@ workspace.
 - `zcash_protocol::local_consensus::LocalNetwork::nu8`
 
 ### Changed
+- MSRV is now 1.91.
 - `zcash_protocol::TxId::from_hex` now returns
   `Result<TxId, zcash_encoding::ReverseHexError>` instead of `Option<TxId>`.
 - `zcash_protocol::consensus::Parameters` now documents the requirement that

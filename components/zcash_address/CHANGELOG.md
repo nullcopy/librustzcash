@@ -10,6 +10,9 @@ workspace.
 
 ## [Unreleased]
 
+### Changed
+- MSRV is now 1.91.
+
 ## [0.14.0] - 2026-10-21
 
 ### Added
