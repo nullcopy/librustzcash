@@ -1,20 +1,24 @@
+use ::transparent::bundle::{OutPoint, TxOut, pq};
 use blake2b_simd::Hash as Blake2bHash;
 use corez::io::Write;
 use zcash_encoding::CompactSize;
-#[cfg(test)]
-use {::transparent::sighash::TransparentAuthorizingContext, zcash_protocol::value::Zatoshis};
+use zcash_protocol::value::Zatoshis;
 
 use crate::transaction::{
-    Authorization, TransactionData, TxId,
+    TxId,
     components::transparent::{write_outpoint, write_script},
-    sighash::V7SignatureContext,
     sighash_v5::TransparentInputsDigests,
     txid::hasher,
     zip248::BundleId,
 };
 
 #[cfg(test)]
-use crate::transaction::zip248::BundleVariant;
+use {
+    crate::transaction::{
+        Authorization, TransactionData, sighash::V7SignatureContext, zip248::BundleVariant,
+    },
+    ::transparent::sighash::TransparentAuthorizingContext,
+};
 
 /// The personalization of every [ZIP 248 variant 0] signature digest.
 ///
@@ -47,10 +51,39 @@ const PQ_SIGNATURE_CONTEXT: &[u8; 16] = b"ZTxPqSigContext_";
 /// [ZIP 248 §S.2]: https://zips.z.cash/zip-0248#s-2-txid_digest
 /// [ZIP 248 §S.3]: https://zips.z.cash/zip-0248#s-3-amounts_sig_digest
 /// [§S.4]: https://zips.z.cash/zip-0248#s-4-scriptpubkeys_sig_digest
+#[cfg(test)]
 pub(crate) fn v7_signature_hash_precomputed<A: Authorization>(
     tx: &TransactionData<A>,
     bundle: BundleId,
     context: &V7SignatureContext<'_>,
+    index: Option<u16>,
+    txid_digest: &TxId,
+    inputs_digests: &TransparentInputsDigests,
+) -> Blake2bHash {
+    let prevout;
+    let transparent = if let V7SignatureContext::Transparent(input) = context {
+        prevout = TxOut::new(*input.value(), (*input.script_pubkey()).clone());
+        Some((input.prevout(), *input.sequence(), &prevout))
+    } else {
+        None
+    };
+    let pq = if let V7SignatureContext::Pq { index } = context {
+        let input = &tx.transparent_bundle().unwrap().pq_inputs()[*index];
+        Some((
+            input.prevout(),
+            input.sequence(),
+            inputs_digests.pq_coin(*index).unwrap(),
+        ))
+    } else {
+        None
+    };
+    v7_signature_hash_core(bundle, transparent, pq, index, txid_digest, inputs_digests)
+}
+
+pub(crate) fn v7_signature_hash_core(
+    bundle: BundleId,
+    transparent: Option<(&OutPoint, u32, &TxOut<Zatoshis>)>,
+    pq: Option<(&OutPoint, u32, &pq::Output<Zatoshis>)>,
     index: Option<u16>,
     txid_digest: &TxId,
     inputs_digests: &TransparentInputsDigests,
@@ -74,28 +107,22 @@ pub(crate) fn v7_signature_hash_precomputed<A: Authorization>(
         .expect("writing to a hasher is infallible");
 
     // S.7.
-    if let V7SignatureContext::Transparent(input) = context {
-        write_outpoint(&mut h, input.prevout()).expect("writing to a hasher is infallible");
-        h.write_all(&input.value().to_i64_le_bytes())
+    if let Some((outpoint, sequence, prevout)) = transparent {
+        write_outpoint(&mut h, outpoint).expect("writing to a hasher is infallible");
+        h.write_all(&prevout.value().to_i64_le_bytes())
             .expect("writing to a hasher is infallible");
         // The matching previous-output script was encoded during precomputation.
-        write_script(&mut h, input.script_pubkey()).expect("precomputed script is encodable");
-        h.write_all(&input.sequence().to_le_bytes())
+        write_script(&mut h, prevout.script_pubkey()).expect("precomputed script is encodable");
+        h.write_all(&sequence.to_le_bytes())
             .expect("writing to a hasher is infallible");
     }
-    if let V7SignatureContext::Pq { index } = context {
-        let txin = &tx
-            .transparent_bundle()
-            .expect("PQ context requires a transparent bundle")
-            .pq_inputs()[*index];
-        let coin = inputs_digests.pq_coin(*index);
+    if let Some((outpoint, sequence, coin)) = pq {
         h.write_all(PQ_SIGNATURE_CONTEXT).expect("infallible");
-        write_outpoint(&mut h, txin.prevout()).expect("infallible");
+        write_outpoint(&mut h, outpoint).expect("infallible");
         super::bytes::PqOutputBytes::from(coin)
             .write(&mut h)
             .expect("infallible");
-        h.write_all(&txin.sequence().to_le_bytes())
-            .expect("infallible");
+        h.write_all(&sequence.to_le_bytes()).expect("infallible");
     }
     if let Some(index) = index {
         h.write_all(&index.to_le_bytes())

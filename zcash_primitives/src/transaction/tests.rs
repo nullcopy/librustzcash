@@ -3162,7 +3162,7 @@ mod v7_signature_digest_vectors {
     }
 
     #[test]
-    fn v7_retained_transparent_inputs_prevent_shielded_signing() {
+    fn v7_retained_transparent_inputs_require_previous_outputs() {
         let transaction = |retain_inputs, pq_inputs| {
             let mut tx = sighash_tx();
             let bundle = tx.transparent_bundle.take().unwrap();
@@ -3217,15 +3217,29 @@ mod v7_signature_digest_vectors {
         };
         let context = SignableInput::V7(V7SignatureContext::SaplingBinding);
         for pq_inputs in [false, true] {
-            for precomputed in [
-                PrecomputedSighashData::new(transaction(true, pq_inputs), &()).unwrap(),
-                PrecomputedSighashData::new_zip244(transaction(true, pq_inputs), &()).unwrap(),
+            let expected = if pq_inputs {
+                zip248::V7DigestError::MissingPqInputContext {
+                    expected: VALUE.len(),
+                    actual: 0,
+                }
+            } else {
+                zip248::V7DigestError::MissingTransparentInputContext {
+                    expected: VALUE.len(),
+                    amounts: 0,
+                    scripts: 0,
+                }
+            };
+            assert!(matches!(
                 PrecomputedSighashData::new_zip244_with_context(
                     transaction(true, pq_inputs),
                     &(),
                     &::transparent::sighash::TransparentSigningContext::new(vec![], vec![]),
-                )
-                .unwrap(),
+                ),
+                Err(crate::transaction::sighash::Zip244Error::Digest(actual)) if actual == expected
+            ));
+            for precomputed in [
+                PrecomputedSighashData::new(transaction(true, pq_inputs), &()).unwrap(),
+                PrecomputedSighashData::new_zip244(transaction(true, pq_inputs), &()).unwrap(),
             ] {
                 for context in [
                     V7SignatureContext::SaplingSpend { index: 0 },
@@ -3244,6 +3258,34 @@ mod v7_signature_digest_vectors {
                 }
             }
         }
+        let original = sighash_tx();
+        let original_bundle = original.transparent_bundle().unwrap();
+        let previous_outputs = ::transparent::sighash::TransparentSigningContext::new(
+            original_bundle
+                .vin()
+                .iter()
+                .zip(VALUE)
+                .zip(scripts())
+                .map(|((input, value), script)| {
+                    (
+                        input.prevout().clone(),
+                        transparent::TxOut::new(Zatoshis::const_from_u64(value), script),
+                    )
+                })
+                .collect(),
+            vec![],
+        );
+        let retained = PrecomputedSighashData::new_zip244_with_context(
+            transaction(true, false),
+            &(),
+            &previous_outputs,
+        )
+        .unwrap();
+        let original = PrecomputedSighashData::new(original, &()).unwrap();
+        assert_eq!(
+            retained.signature_hash(&context).unwrap().as_ref(),
+            original.signature_hash(&context).unwrap().as_ref(),
+        );
         // An output-only retained transparent bundle has no previous outputs to bind.
         assert!(
             PrecomputedSighashData::new(transaction(false, false), &())

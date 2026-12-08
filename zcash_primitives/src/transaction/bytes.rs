@@ -42,15 +42,20 @@
 
 use alloc::vec::Vec;
 
+use ::transparent::sighash::TransparentAuthorizingContext;
 use blake2b_simd::Hash as Blake2bHash;
 use corez::io::{self, Read, Write};
 use zcash_encoding::{Array, Vector};
-use zcash_protocol::consensus::{BlockHeight, BranchId};
+use zcash_protocol::{
+    consensus::{BlockHeight, BranchId},
+    value::Zatoshis,
+};
 
 use crate::encoding::{ReadBytesExt, WriteBytesExt};
 
 use super::{
     TxId, TxVersion, Zip244Digests,
+    sighash::V7SighashData,
     zip248::{BundleDigestProvider, BundleId, V7DigestError},
 };
 
@@ -170,6 +175,27 @@ struct V7HeaderBytes {
 }
 
 impl TransactionBytes {
+    /// Precomputes owned [ZIP 248] variant-0 signature data without decoding
+    /// shielded fields or interpreting the raw consensus branch identifier.
+    ///
+    /// Previous outputs must follow transparent input order; supplied outpoints,
+    /// when present, must match. The provider's effect digests are trusted.
+    /// Returns an error for a non-V7 transaction, unresolved effect digests, or
+    /// incomplete, mismatched or unencodable previous-output context.
+    ///
+    /// Opaque transparent effects prevent all signatures. Other opaque effects
+    /// require provider digests but do not prevent signing recognized bundles.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn precompute_v7_sighash(
+        &self,
+        provider: &impl BundleDigestProvider,
+        context: &impl TransparentAuthorizingContext<Zatoshis>,
+    ) -> Result<V7SighashData, V7DigestError> {
+        let body = self.body.as_v7().ok_or(V7DigestError::NotV7)?;
+        V7SighashData::from_bytes(body, self.v7_txid(provider)?, context)
+    }
+
     /// Constructs a version 1 through 6 transaction from its header fields and body.
     ///
     /// `consensus_branch_id` is the raw `nConsensusBranchId` value. It is
