@@ -77,42 +77,6 @@ pub enum V7SignatureContext<'a> {
     IronwoodBinding,
 }
 
-#[cfg(test)]
-impl V7SignatureContext<'_> {
-    /// Returns the bundle type whose signature this context describes.
-    pub(crate) fn bundle_type(&self) -> BundleType {
-        match self {
-            V7SignatureContext::Transparent(_) | V7SignatureContext::Pq { .. } => {
-                BundleType::TRANSPARENT
-            }
-            V7SignatureContext::SaplingSpend { .. } | V7SignatureContext::SaplingBinding => {
-                BundleType::SAPLING
-            }
-            V7SignatureContext::OrchardAction { .. } | V7SignatureContext::OrchardBinding => {
-                BundleType::ORCHARD
-            }
-            V7SignatureContext::IronwoodAction { .. } | V7SignatureContext::IronwoodBinding => {
-                BundleType::IRONWOOD
-            }
-        }
-    }
-
-    /// Returns the local index of the signed Spend or action, or `None` for a binding
-    /// signature.
-    pub(crate) fn index(&self) -> Option<usize> {
-        match self {
-            V7SignatureContext::Transparent(input) => Some(*input.index()),
-            V7SignatureContext::Pq { index }
-            | V7SignatureContext::SaplingSpend { index }
-            | V7SignatureContext::OrchardAction { index }
-            | V7SignatureContext::IronwoodAction { index } => Some(*index),
-            V7SignatureContext::SaplingBinding
-            | V7SignatureContext::OrchardBinding
-            | V7SignatureContext::IronwoodBinding => None,
-        }
-    }
-}
-
 impl<'a> SignableInput<'a> {
     /// Selects the transparent signature context for `version`.
     ///
@@ -380,9 +344,17 @@ where
 impl<A: Authorization> PrecomputedSighashData<A> {
     /// Computes V5 and later signature digests with separate previous-output context.
     ///
-    /// Context entries must follow transaction input order. Returns
-    /// [`Zip244Error::NotZip244`] for earlier formats and [`Zip244Error::Digest`]
-    /// for unresolved effects or missing, mismatched, or unencodable previous outputs.
+    /// V5 and V6 coinbase transactions ignore the context. Opaque V7 transparent
+    /// effects cannot be bound to the supplied context, so signature hashing is
+    /// unavailable even if precomputation succeeds. Otherwise, legacy amounts
+    /// and scriptPubKeys must match the legacy input list in count and order.
+    /// Legacy outpoints are optional but must match if supplied. In V7, PQ coins
+    /// and their required matching outpoints must follow the independent PQ
+    /// input list, with one entry per input.
+    ///
+    /// Returns [`Zip244Error::NotZip244`] for earlier formats and
+    /// [`Zip244Error::Digest`] for unresolved effects or missing, mismatched,
+    /// or unencodable previous outputs.
     pub fn new_zip244_with_context(
         tx: TransactionData<A>,
         provider: &impl BundleDigestProvider,
@@ -466,7 +438,7 @@ impl<A: Authorization> PrecomputedSighashData<A> {
                 Some(V7SighashData::from_typed(
                     &tx,
                     to_txid_v7(tx.consensus_branch_id.into(), parts),
-                    transparent_inputs_digests.unwrap_or_else(TransparentInputsDigests::empty),
+                    transparent_inputs_digests,
                 )),
             )
         } else {
@@ -495,17 +467,32 @@ impl<A: Authorization> PrecomputedSighashData<A> {
         self.tx
     }
 
-    /// Computes the signature hash for an input to the transaction.
+    /// Computes the digest for the requested input or bundle signature.
     ///
     /// This runs in time independent of the number of inputs and outputs of the
-    /// transaction.
+    /// transaction. It does not validate transaction consensus rules or policy.
     ///
-    /// Returns an error if the transaction version is unsupported, the context does
-    /// not identify a signature in this transaction, or previous-output context is
-    /// unavailable or mismatched. V5 and V6 reject undefined transparent hash types
-    /// and `SIGHASH_SINGLE` without a corresponding output. V7 requires `SIGHASH_ALL`.
-    /// Retained V7 transparent effects require previous-output context; opaque
-    /// transparent effects prevent all signatures.
+    /// In V7, legacy and PQ indices are local to their own input lists in the
+    /// transparent bundle. A legacy request must use `SIGHASH_ALL` and match
+    /// the cached outpoint, sequence, amount, and scriptPubKey. A PQ digest
+    /// is not itself the network-separated [`PqSigningMessage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported versions, contexts incompatible with
+    /// the transaction version, missing bundles, invalid positions, or
+    /// unavailable or mismatched previous-output context. Pre-V7 transparent
+    /// coinbase inputs have no signature. Pre-V5 transparent script codes must
+    /// fit the script length encoding. V5 and V6 reject undefined transparent
+    /// hash types and `SIGHASH_SINGLE` without a corresponding output.
+    ///
+    /// V7 also rejects positions that do not fit in `u16`, non-`SIGHASH_ALL`
+    /// legacy requests, and unsupported `sighashInfo` on the selected signature.
+    /// Every V7 signature commits to all spent transparent outputs. Opaque
+    /// transparent effects or missing previous outputs for retained recognized
+    /// transparent inputs prevent every V7 signature digest, even if
+    /// precomputation succeeded. In either case this returns
+    /// [`SighashError::RetainedTransparentInputs`].
     pub fn signature_hash(
         &self,
         signable_input: &SignableInput,
@@ -567,8 +554,8 @@ impl<A: Authorization> PrecomputedSighashData<A> {
         let coin = self
             .v7
             .as_ref()
-            .and_then(|v7| v7.inputs.pq_coin(index))
-            .ok_or(SighashError::MissingTransparentInputContext)?;
+            .ok_or(SighashError::MissingTransparentInputContext)?
+            .pq_coin(index)?;
         /// Domain for signatures spending format-0 PQ outputs.
         const DOMAIN: &[u8] = b"ZCASH/PQ/OUT/";
         /// The format and scheme each occupy one context byte.
@@ -724,7 +711,7 @@ mod context_tests {
             OpaqueAuthBundleBytes, OpaqueEffectBundleBytes, V7AuthBundleBytes, V7EffectBundleBytes,
         },
         sighash_v5::TransparentInputsDigests,
-        sighash_v7::v7_signature_hash_precomputed,
+        sighash_v7::{SignatureContext, v7_signature_hash_core},
         tests::{TestUnauthorized, with_test_transparent_auth},
         zip248::{
             BundleId, BundleType, BundleVariant, SuppliedBundleDigests, V7DigestError,
@@ -1387,16 +1374,14 @@ mod context_tests {
             data.v7.as_ref().unwrap().txid().as_ref().as_slice(),
             hex::decode(txid).unwrap()
         );
-        let inputs = &data.v7.as_ref().unwrap().inputs;
+        let inputs = data.v7.as_ref().unwrap().inputs().unwrap();
         assert_eq!(inputs.amounts().as_bytes(), hex::decode(amounts).unwrap());
         assert_eq!(inputs.scripts().as_bytes(), hex::decode(scripts).unwrap());
         // The fixture has no Sapling bundle, so exercise the digest encoder only.
         assert_eq!(
-            v7_signature_hash_precomputed(
-                data.tx(),
+            v7_signature_hash_core(
                 V7EffectBundleBytes::SAPLING_ID,
-                &V7SignatureContext::SaplingBinding,
-                None,
+                SignatureContext::Binding,
                 data.v7.as_ref().unwrap().txid(),
                 inputs,
             )
@@ -1409,7 +1394,7 @@ mod context_tests {
     fn v7_without_transparent_inputs_caches_empty_digests() {
         let data = PrecomputedSighashData::new(empty_tx(TxVersion::V7), &()).unwrap();
         assert!(data.v7.is_some());
-        let inputs = &data.v7.as_ref().unwrap().inputs;
+        let inputs = data.v7.as_ref().unwrap().inputs().unwrap();
         let empty = TransparentInputsDigests::empty();
         assert_eq!(inputs.amounts(), empty.amounts());
         assert_eq!(inputs.scripts(), empty.scripts());

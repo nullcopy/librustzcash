@@ -176,15 +176,63 @@ struct V7HeaderBytes {
 
 impl TransactionBytes {
     /// Precomputes owned [ZIP 248] variant-0 signature data without decoding
-    /// shielded fields or interpreting the raw consensus branch identifier.
+    /// shielded fields. The raw consensus branch ID is committed to verbatim;
+    /// it need not be recognized, but the V7 header must encode a nonzero ID.
     ///
-    /// Previous outputs must follow transparent input order; supplied outpoints,
-    /// when present, must match. The provider's effect digests are trusted.
-    /// Returns an error for a non-V7 transaction, unresolved effect digests, or
-    /// incomplete, mismatched or unencodable previous-output context.
+    /// Legacy amounts and scriptPubKeys must each match the count and order of
+    /// the legacy input list. If legacy outpoints are supplied, they must also
+    /// match that list. PQ coins must match the independent PQ input list in
+    /// count and order, and every coin must be supplied with its matching
+    /// outpoint. These commitments are needed even for shielded signatures.
     ///
-    /// Opaque transparent effects prevent all signatures. Other opaque effects
-    /// require provider digests but do not prevent signing recognized bundles.
+    /// Effect digests supplied by `provider` are trusted, not verified. This
+    /// computes digest data, not a consensus validity or policy check.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a non-V7 transaction, unresolved effect digests,
+    /// or incorrect previous-output counts, mismatched outpoints, or unencodable
+    /// scripts for known input lists. If opaque transparent effects have a
+    /// provider digest, construction succeeds without binding the previous-output
+    /// context, but every [`V7SighashData::signature_hash`] request fails.
+    /// Other opaque effect bundles require provider digests but do not prevent
+    /// hashing signatures for recognized bundles.
+    ///
+    /// # Example
+    ///
+    /// Compute a binding digest for an output-only Sapling bundle without
+    /// authorization. The output fields are placeholders, not a valid payment.
+    ///
+    /// ```
+    /// use transparent::sighash::TransparentSigningContext;
+    /// use zcash_primitives::transaction::{
+    ///     bytes::{
+    ///         SaplingOutputBytes, TransactionBytes, V7EffectBundleBytes, V7SaplingBundleBytes,
+    ///         V7TransactionBodyBytes,
+    ///     },
+    ///     sighash::V7SignatureSelector,
+    /// };
+    /// use zcash_protocol::consensus::BranchId;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let cache = {
+    ///     let output = SaplingOutputBytes::from_parts([0; 32], [0; 32], [0; 32], [0; 580], [0; 80]);
+    ///     let sapling = V7SaplingBundleBytes::from_parts(vec![], vec![output]);
+    ///     let body = V7TransactionBodyBytes::from_parts(
+    ///         vec![],
+    ///         vec![V7EffectBundleBytes::Sapling(sapling)],
+    ///         vec![],
+    ///     )?;
+    ///     let tx = TransactionBytes::from_v7_parts(BranchId::Nu8.into(), 0.into(), body)?;
+    ///     let context = TransparentSigningContext::new(vec![], vec![]);
+    ///     tx.precompute_v7_sighash(&(), &context)?
+    /// };
+    /// // The transaction and previous-output context are no longer needed.
+    /// let digest = cache.signature_hash(&V7SignatureSelector::SaplingBinding)?;
+    /// let digest_bytes: &[u8; 32] = digest.as_ref();
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn precompute_v7_sighash(

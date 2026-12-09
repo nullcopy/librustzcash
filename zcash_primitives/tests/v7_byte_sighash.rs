@@ -1,19 +1,19 @@
 use transparent::{
     address::Script,
-    bundle::{OutPoint, TxOut},
+    bundle::{OutPoint, TxIn, TxOut, pq},
     sighash::{SighashType, SignableInput as TransparentInput, TransparentSigningContext},
 };
 use zcash_primitives::transaction::{
     Authorized, EffectsBytesError, EffectsOnly, TransactionData, TxVersion,
     bytes::{
-        OpaqueEffectBundleBytes, OrchardSignatureBytes, SaplingSignatureBytes, SaplingSpendBytes,
-        SighashInfoBytes, TransactionBodyBytes, TransactionBytes, TransparentAuthBytes,
-        TransparentEffectsBytes, TransparentInputAuthBytes, TransparentInputEffectingBytes,
-        TransparentOutPointBytes, TransparentOutputBytes, TransparentOutputValueBytes,
-        TransparentScriptBytes, TransparentSighashInfoBytes, V5TransactionBodyBytes,
-        V6TransactionBodyBytes, V7AuthBundleBytes, V7EffectBundleBytes, V7OrchardAuthBytes,
-        V7OrchardBundleBytes, V7SaplingAuthBytes, V7SaplingBundleBytes, V7TransactionBodyBytes,
-        ValuePoolDeltaBytes,
+        OpaqueEffectBundleBytes, OrchardSignatureBytes, PqOutputBytes, SaplingSignatureBytes,
+        SaplingSpendBytes, SighashInfoBytes, TransactionBodyBytes, TransactionBytes,
+        TransparentAuthBytes, TransparentEffectsBytes, TransparentInputAuthBytes,
+        TransparentInputEffectingBytes, TransparentOutPointBytes, TransparentOutputBytes,
+        TransparentOutputValueBytes, TransparentScriptBytes, TransparentSighashInfoBytes,
+        V5TransactionBodyBytes, V6TransactionBodyBytes, V7AuthBundleBytes, V7EffectBundleBytes,
+        V7OrchardAuthBytes, V7OrchardBundleBytes, V7SaplingAuthBytes, V7SaplingBundleBytes,
+        V7TransactionBodyBytes, ValuePoolDeltaBytes,
     },
     components::GROTH_PROOF_SIZE,
     sighash::{
@@ -31,6 +31,10 @@ use zcash_protocol::{
 #[path = "../src/transaction/tests/data/zip_0248/zip_0248.rs"]
 mod vectors;
 
+#[allow(dead_code)]
+#[path = "../src/transaction/tests/data/zip_0248/zakura_pq/zip_0248_pq.rs"]
+mod pq_vectors;
+
 /// Transparent inputs in the pinned `signature-mixed` fixture.
 const OUTPOINTS: [([u8; 32], u32); 2] = [([0x11; 32], 3), ([0x22; 32], 0)];
 /// Transparent input sequences in the pinned fixture.
@@ -39,6 +43,24 @@ const SEQUENCES: [u32; 2] = [0x0102_0304, u32::MAX];
 const AMOUNTS: [Zatoshis; 2] = [
     Zatoshis::const_from_u64(1_000),
     Zatoshis::const_from_u64(2_000),
+];
+/// One selector for each kind of shielded signature.
+const SHIELDED_SELECTORS: [(V7SignatureSelector, BundleType); 6] = [
+    (
+        V7SignatureSelector::SaplingSpend { index: 0 },
+        BundleType::SAPLING,
+    ),
+    (V7SignatureSelector::SaplingBinding, BundleType::SAPLING),
+    (
+        V7SignatureSelector::OrchardAction { index: 0 },
+        BundleType::ORCHARD,
+    ),
+    (V7SignatureSelector::OrchardBinding, BundleType::ORCHARD),
+    (
+        V7SignatureSelector::IronwoodAction { index: 0 },
+        BundleType::IRONWOOD,
+    ),
+    (V7SignatureSelector::IronwoodBinding, BundleType::IRONWOOD),
 ];
 
 fn scripts() -> [Script; 2] {
@@ -91,16 +113,16 @@ fn transparent_effects() -> V7EffectBundleBytes {
 
 fn transparent_auth(info: [Vec<u8>; 2]) -> V7AuthBundleBytes {
     V7AuthBundleBytes::Transparent(TransparentAuthBytes::from_parts(
-        info.into_iter()
-            .map(|bytes| {
-                TransparentInputAuthBytes::from_parts(
-                    TransparentSighashInfoBytes::from_bytes(bytes),
-                    TransparentScriptBytes::default(),
-                )
-            })
-            .collect(),
+        info.into_iter().map(input_auth).collect(),
         vec![],
     ))
+}
+
+fn input_auth(info: Vec<u8>) -> TransparentInputAuthBytes {
+    TransparentInputAuthBytes::from_parts(
+        TransparentSighashInfoBytes::from_bytes(info),
+        TransparentScriptBytes::default(),
+    )
 }
 
 fn transaction(
@@ -359,6 +381,188 @@ fn transparent_sighash_info_is_checked_only_for_selected_input() {
 }
 
 #[test]
+fn pq_only_bundle_uses_pq_indices_and_has_no_legacy_indices() {
+    let vector = pq_vectors::TEST_VECTORS
+        .iter()
+        .find(|vector| vector.name == "PQ_ONLY")
+        .unwrap();
+    let bytes = TransactionBytes::read(vector.tx).unwrap();
+    let transparent = bytes.body().as_v7().unwrap().transparent().unwrap();
+    assert!(transparent.inputs().is_empty());
+    let pq_count = transparent.pq_inputs().len();
+    assert_eq!(pq_count, vector.pq_spent_outputs.len());
+    assert_eq!(pq_count, vector.signature_digests.len());
+    let context = TransparentSigningContext::new(
+        vec![],
+        transparent
+            .pq_inputs()
+            .iter()
+            .zip(vector.pq_spent_outputs)
+            .map(|(input, coin)| {
+                (
+                    (*input.prevout()).into(),
+                    PqOutputBytes::read(&coin[..]).unwrap().try_into().unwrap(),
+                )
+            })
+            .collect(),
+    );
+    let cache = bytes.precompute_v7_sighash(&(), &context).unwrap();
+    assert_eq!(cache.txid().as_ref(), &vector.txid);
+    for (index, expected) in vector.signature_digests.iter().enumerate() {
+        assert_eq!(
+            cache
+                .signature_hash(&V7SignatureSelector::Pq { index })
+                .unwrap()
+                .as_ref(),
+            expected,
+        );
+    }
+    for (selector, count) in [
+        (V7SignatureSelector::Transparent { index: 0 }, 0),
+        (V7SignatureSelector::Pq { index: pq_count }, pq_count),
+    ] {
+        assert_eq!(
+            cache.signature_hash(&selector).unwrap_err(),
+            SighashError::IndexOutOfRange {
+                bundle_type: BundleType::TRANSPARENT,
+                index: count,
+                count,
+            },
+        );
+    }
+}
+
+#[test]
+fn legacy_and_pq_lists_have_independent_bounds_and_authorization() {
+    let V7EffectBundleBytes::Transparent(legacy) = transparent_effects() else {
+        unreachable!()
+    };
+    let pq_prevout = OutPoint::new([0x33; 32], 1);
+    let pq_coin = pq::Output::new(
+        Zatoshis::const_from_u64(3_000),
+        pq::Scheme::BONSAI,
+        pq::Commitment::from_bytes([0x44; pq::COMMITMENT_BYTES]),
+    );
+    let transparent = V7EffectBundleBytes::Transparent(TransparentEffectsBytes::from_parts(
+        legacy.inputs().to_vec(),
+        legacy.outputs().to_vec(),
+        vec![TransparentInputEffectingBytes::from_parts(
+            (&pq_prevout).into(),
+            u32::MAX,
+        )],
+        vec![],
+        legacy.lock_time(),
+    ));
+    let fixture = mixed_fixture();
+    let sapling = fixture.body().as_v7().unwrap().sapling().unwrap();
+    let effects = vec![transparent, V7EffectBundleBytes::Sapling(sapling.clone())];
+    let context = TransparentSigningContext::new(previous_outputs(), vec![(pq_prevout, pq_coin)]);
+    let make_cache = |auth| {
+        transaction(BranchId::Nu8.into(), effects.clone(), auth)
+            .precompute_v7_sighash(&(), &context)
+            .unwrap()
+    };
+    let absent = make_cache(vec![]);
+    let selectors = [
+        V7SignatureSelector::Transparent { index: 0 },
+        V7SignatureSelector::Transparent { index: 1 },
+        V7SignatureSelector::Pq { index: 0 },
+        V7SignatureSelector::SaplingSpend { index: 0 },
+        V7SignatureSelector::SaplingBinding,
+    ];
+    for unsupported in [None, Some(0), Some(1), Some(2)] {
+        let auth = |position| input_auth(vec![u8::from(unsupported == Some(position))]);
+        let cache = make_cache(vec![V7AuthBundleBytes::Transparent(
+            TransparentAuthBytes::from_parts(vec![auth(0), auth(1)], vec![auth(2)]),
+        )]);
+        for (position, selector) in selectors.iter().enumerate() {
+            let result = cache.signature_hash(selector);
+            if unsupported == Some(position) {
+                assert_eq!(
+                    result.unwrap_err(),
+                    SighashError::UnsupportedV7SighashInfo(BundleId::new(
+                        BundleType::TRANSPARENT,
+                        BundleVariant::DEFAULT,
+                    )),
+                    "{selector:?}",
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap().as_ref(),
+                    absent.signature_hash(selector).unwrap().as_ref(),
+                    "{selector:?}",
+                );
+            }
+        }
+        for (selector, count) in [
+            (V7SignatureSelector::Transparent { index: 2 }, 2),
+            (V7SignatureSelector::Pq { index: 1 }, 1),
+        ] {
+            assert_eq!(
+                cache.signature_hash(&selector).unwrap_err(),
+                SighashError::IndexOutOfRange {
+                    bundle_type: BundleType::TRANSPARENT,
+                    index: count,
+                    count,
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn shielded_signatures_use_empty_input_commitments_with_or_without_transparent_outputs() {
+    let fixture = mixed_fixture();
+    let body = fixture.body().as_v7().unwrap();
+    let sapling = V7EffectBundleBytes::Sapling(body.sapling().unwrap().clone());
+    let output_only = V7EffectBundleBytes::Transparent(TransparentEffectsBytes::from_parts(
+        vec![],
+        body.transparent().unwrap().outputs().to_vec(),
+        vec![],
+        vec![],
+        0,
+    ));
+    let context = TransparentSigningContext::new(vec![], vec![]);
+    let make_cache = |effects| {
+        transaction(BranchId::Nu8.into(), effects, vec![])
+            .precompute_v7_sighash(&(), &context)
+            .unwrap()
+    };
+    let absent = make_cache(vec![sapling.clone()]);
+    let output_only = make_cache(vec![output_only, sapling]);
+    assert_ne!(absent.txid(), output_only.txid());
+
+    // ZIP 248 §S.1–S.7: an empty-list commitment is a personalized hash of
+    // empty bytes, and the Sapling binding context has no trailing index.
+    let hasher = |personal| {
+        blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(personal)
+            .to_state()
+    };
+    for cache in [absent, output_only] {
+        let mut hash = hasher(b"ZcashSigHash_v7_");
+        hash.update(&[0]); // Variant 0 sighash.
+        hash.update(cache.txid().as_ref());
+        for personal in [
+            b"ZTxTrAmountsHash",
+            b"ZTxTrScriptsHash",
+            b"ZTxPqSpentOutHsh",
+        ] {
+            hash.update(hasher(personal).finalize().as_bytes());
+        }
+        hash.update(&[2, 0]); // Sapling bundle type and default bundle variant.
+        assert_eq!(
+            cache
+                .signature_hash(&V7SignatureSelector::SaplingBinding)
+                .unwrap()
+                .as_ref(),
+            hash.finalize().as_bytes(),
+        );
+    }
+}
+
+#[test]
 fn shielded_sighash_info_is_checked_only_for_selected_signature() {
     let make_cache = |auth| {
         transaction(
@@ -434,16 +638,8 @@ fn unrelated_opaque_effects_use_provider_and_commit_to_supplied_digest() {
 }
 
 #[test]
-fn opaque_transparent_effects_prevent_even_shielded_signing() {
+fn opaque_transparent_effects_block_all_selectors_but_not_the_txid() {
     let key = BundleId::new(BundleType::TRANSPARENT, BundleVariant::new(1).unwrap());
-    let bytes = transaction(
-        BranchId::Nu8.into(),
-        vec![
-            V7EffectBundleBytes::Opaque(OpaqueEffectBundleBytes::from_parts(key, vec![1]).unwrap()),
-            undecodable_sapling_effects([0; 32]),
-        ],
-        vec![],
-    );
     let mut provider = SuppliedBundleDigests::new();
     provider
         .insert_effects(
@@ -451,15 +647,38 @@ fn opaque_transparent_effects_prevent_even_shielded_signing() {
             blake2b_simd::Params::new().hash_length(32).hash(b"opaque"),
         )
         .unwrap();
-    let cache = bytes
-        .precompute_v7_sighash(&provider, &TransparentSigningContext::new(vec![], vec![]))
-        .unwrap();
-    assert_eq!(
-        cache
-            .signature_hash(&V7SignatureSelector::SaplingBinding)
-            .unwrap_err(),
-        SighashError::RetainedTransparentInputs,
-    );
+    let fixture = mixed_fixture();
+    let body = fixture.body().as_v7().unwrap();
+    let shielded = [
+        V7EffectBundleBytes::Sapling(body.sapling().unwrap().clone()),
+        V7EffectBundleBytes::Orchard(body.orchard().unwrap().clone()),
+        V7EffectBundleBytes::Ironwood(body.ironwood().unwrap().clone()),
+    ];
+    let selectors = [
+        V7SignatureSelector::Transparent { index: 0 },
+        V7SignatureSelector::Pq { index: 0 },
+    ]
+    .into_iter()
+    .chain(SHIELDED_SELECTORS.map(|(selector, _)| selector));
+    for shielded in [&[][..], &shielded[..]] {
+        let mut effects = vec![V7EffectBundleBytes::Opaque(
+            OpaqueEffectBundleBytes::from_parts(key, vec![1]).unwrap(),
+        )];
+        effects.extend_from_slice(shielded);
+        let bytes = transaction(BranchId::Nu8.into(), effects, vec![]);
+        let cache = bytes
+            .precompute_v7_sighash(&provider, &TransparentSigningContext::new(vec![], vec![]))
+            .unwrap();
+        assert_eq!(cache.txid(), &bytes.v7_txid(&provider).unwrap());
+        for selector in selectors.clone() {
+            assert_eq!(
+                cache.signature_hash(&selector).unwrap_err(),
+                SighashError::RetainedTransparentInputs,
+                "{selector:?}; shielded bundle count: {}",
+                shielded.len(),
+            );
+        }
+    }
 }
 
 #[test]
@@ -507,23 +726,7 @@ fn byte_selector_rejects_absent_bundles_and_out_of_range_indices() {
     let cache = transaction(BranchId::Nu8.into(), vec![transparent_effects()], vec![])
         .precompute_v7_sighash(&(), &signing_context())
         .unwrap();
-    for (selector, bundle_type) in [
-        (
-            V7SignatureSelector::SaplingSpend { index: 0 },
-            BundleType::SAPLING,
-        ),
-        (V7SignatureSelector::SaplingBinding, BundleType::SAPLING),
-        (
-            V7SignatureSelector::OrchardAction { index: 0 },
-            BundleType::ORCHARD,
-        ),
-        (V7SignatureSelector::OrchardBinding, BundleType::ORCHARD),
-        (
-            V7SignatureSelector::IronwoodAction { index: 0 },
-            BundleType::IRONWOOD,
-        ),
-        (V7SignatureSelector::IronwoodBinding, BundleType::IRONWOOD),
-    ] {
+    for (selector, bundle_type) in SHIELDED_SELECTORS {
         assert_eq!(
             cache.signature_hash(&selector).unwrap_err(),
             SighashError::MissingBundle(bundle_type),
@@ -681,9 +884,11 @@ fn typed_retained_transparent_adapter_checks_selected_signature_info() {
     let context = signing_context();
     let typed = PrecomputedSighashData::new_zip244_with_context(retained, &(), &context).unwrap();
     let byte_cache = bytes.precompute_v7_sighash(&(), &context).unwrap();
-    for (index, script) in scripts().iter().enumerate() {
+    let vin = effects.transparent_bundle().unwrap().vin();
+    let scripts = scripts();
+    for (index, script) in scripts.iter().enumerate() {
         let input = TransparentInput::from_inputs(
-            effects.transparent_bundle().unwrap().vin(),
+            vin,
             SighashType::ALL,
             index,
             script,
@@ -711,4 +916,46 @@ fn typed_retained_transparent_adapter_checks_selected_signature_info() {
             );
         }
     }
+
+    // For the unsupported input, validate the requested signing context before
+    // checking the authorization's sighashInfo.
+    let index = 1;
+    let script = &scripts[index];
+    let value = AMOUNTS[index];
+    let prevout = vin[index].prevout();
+    let sequence = vin[index].sequence();
+    let sign = |inputs: &[TxIn<_>], hash_type, script_pubkey, value| {
+        let input =
+            TransparentInput::from_inputs(inputs, hash_type, index, script, script_pubkey, value)
+                .unwrap();
+        typed
+            .signature_hash(&SignableInput::V7(V7SignatureContext::Transparent(input)))
+            .unwrap_err()
+    };
+    for (kind, script_pubkey, value) in [
+        ("value", script, Zatoshis::ZERO),
+        ("scriptPubKey", &scripts[0], value),
+    ] {
+        assert_eq!(
+            sign(vin, SighashType::ALL, script_pubkey, value),
+            SighashError::TransparentInputMismatch { index },
+            "{kind}",
+        );
+    }
+    for (kind, prevout, sequence) in [
+        ("prevout", vin[0].prevout(), sequence),
+        ("sequence", prevout, vin[0].sequence()),
+    ] {
+        let mut wrong_vin = vin.to_vec();
+        wrong_vin[index] = TxIn::from_parts(prevout.clone(), (), sequence);
+        assert_eq!(
+            sign(&wrong_vin, SighashType::ALL, script, value),
+            SighashError::TransparentInputMismatch { index },
+            "{kind}",
+        );
+    }
+    assert_eq!(
+        sign(vin, SighashType::NONE, script, value),
+        SighashError::UnsupportedV7SighashType(SighashType::NONE),
+    );
 }

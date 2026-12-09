@@ -66,6 +66,15 @@ impl TransparentInputsDigests {
         )
     }
 
+    /// Validates and caches the previous outputs for the two independent input lists.
+    ///
+    /// Amounts and scripts must each have one entry per legacy input, in legacy
+    /// input order. Legacy outpoints are optional; if supplied, they must match
+    /// the legacy input list exactly. Each PQ context entry must include its
+    /// outpoint, and the entries must match the PQ input list in count and order.
+    /// The result owns the validated coins and commitments and does not borrow
+    /// the context. An unencodable legacy script or a count or outpoint mismatch
+    /// is an error.
     pub(crate) fn for_outpoints(
         inputs: impl ExactSizeIterator<Item = impl Borrow<OutPoint>>,
         pq_outpoints: impl ExactSizeIterator<Item = impl Borrow<OutPoint>>,

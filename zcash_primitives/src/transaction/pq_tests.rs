@@ -33,6 +33,7 @@ use super::{
         PrecomputedSighashData, SighashError, SignableInput, V7SignatureContext,
         V7SignatureSelector,
     },
+    sighash_v7::{SignatureContext, v7_signature_hash_core},
     txid::TxIdDigester,
     zip248::{BundleId, BundleType, BundleVariant, V7DigestError, ValuePoolDeltasBuilder},
 };
@@ -513,9 +514,9 @@ fn signatures(context: &TransparentSigningContext<Zatoshis>) -> Vec<[u8; 32]> {
     .into_iter()
     .map(|signer| {
         let binding = match &signer {
-            V7SignatureContext::SaplingBinding => Some(V7SignatureContext::SaplingBinding),
-            V7SignatureContext::OrchardBinding => Some(V7SignatureContext::OrchardBinding),
-            V7SignatureContext::IronwoodBinding => Some(V7SignatureContext::IronwoodBinding),
+            V7SignatureContext::SaplingBinding => Some(V7EffectBundleBytes::SAPLING_ID),
+            V7SignatureContext::OrchardBinding => Some(V7EffectBundleBytes::ORCHARD_ID),
+            V7SignatureContext::IronwoodBinding => Some(V7EffectBundleBytes::IRONWOOD_ID),
             _ => None,
         };
         if let Some(binding) = binding {
@@ -525,17 +526,10 @@ fn signatures(context: &TransparentSigningContext<Zatoshis>) -> Vec<[u8; 32]> {
             ));
             // The fixture has no shielded bundles. Their binding contexts
             // exercise only the digest encoder, not a valid signing request.
-            return super::sighash_v7::v7_signature_hash_precomputed(
-                prepared.tx(),
-                BundleId::new(binding.bundle_type(), BundleVariant::DEFAULT),
-                &binding,
-                None,
-                &txid,
-                &inputs,
-            )
-            .as_bytes()
-            .try_into()
-            .unwrap();
+            return v7_signature_hash_core(binding, SignatureContext::Binding, &txid, &inputs)
+                .as_bytes()
+                .try_into()
+                .unwrap();
         }
         let selector = match &signer {
             V7SignatureContext::Transparent(_) => V7SignatureSelector::Transparent { index: 0 },
